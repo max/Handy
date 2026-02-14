@@ -81,8 +81,44 @@ pub struct ShortcutBinding {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub default_binding: String,
-    pub current_binding: String,
+    #[serde(
+        default,
+        alias = "default_binding",
+        deserialize_with = "deserialize_binding_list"
+    )]
+    pub default_bindings: Vec<String>,
+    #[serde(
+        default,
+        alias = "current_binding",
+        deserialize_with = "deserialize_binding_list"
+    )]
+    pub current_bindings: Vec<String>,
+}
+
+fn deserialize_binding_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BindingField {
+        Single(String),
+        Multi(Vec<String>),
+        Empty,
+    }
+
+    let parsed = BindingField::deserialize(deserializer)?;
+    let values = match parsed {
+        BindingField::Single(s) => vec![s],
+        BindingField::Multi(v) => v,
+        BindingField::Empty => vec![],
+    };
+
+    Ok(values
+        .into_iter()
+        .map(|binding| binding.trim().to_string())
+        .filter(|binding| !binding.is_empty())
+        .collect())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
@@ -590,6 +626,67 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
     changed
 }
 
+fn ensure_binding_defaults(settings: &mut AppSettings) -> bool {
+    let mut changed = false;
+    let default_settings = get_default_settings();
+
+    for (id, default_binding) in default_settings.bindings {
+        if let Some(existing) = settings.bindings.get_mut(&id) {
+            if existing.default_bindings.is_empty() {
+                existing.default_bindings = default_binding.default_bindings.clone();
+                changed = true;
+            }
+            if existing.current_bindings.is_empty() {
+                existing.current_bindings = existing.default_bindings.clone();
+                changed = true;
+            }
+        } else {
+            settings.bindings.insert(id, default_binding);
+            changed = true;
+        }
+    }
+
+    for binding in settings.bindings.values_mut() {
+        let mut seen = std::collections::HashSet::new();
+        let normalized_default: Vec<String> = binding
+            .default_bindings
+            .iter()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .filter(|b| seen.insert(b.clone()))
+            .collect();
+        if normalized_default != binding.default_bindings {
+            binding.default_bindings = normalized_default;
+            changed = true;
+        }
+
+        seen.clear();
+        let normalized_current: Vec<String> = binding
+            .current_bindings
+            .iter()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .filter(|b| seen.insert(b.clone()))
+            .collect();
+        if normalized_current != binding.current_bindings {
+            binding.current_bindings = normalized_current;
+            changed = true;
+        }
+
+        if binding.default_bindings.is_empty() {
+            binding.default_bindings = vec!["escape".to_string()];
+            changed = true;
+        }
+
+        if binding.current_bindings.is_empty() {
+            binding.current_bindings = binding.default_bindings.clone();
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
 
 pub fn get_default_settings() -> AppSettings {
@@ -609,8 +706,8 @@ pub fn get_default_settings() -> AppSettings {
             id: "transcribe".to_string(),
             name: "Transcribe".to_string(),
             description: "Converts your speech into text.".to_string(),
-            default_binding: default_shortcut.to_string(),
-            current_binding: default_shortcut.to_string(),
+            default_bindings: vec![default_shortcut.to_string()],
+            current_bindings: vec![default_shortcut.to_string()],
         },
     );
     #[cfg(target_os = "windows")]
@@ -629,8 +726,8 @@ pub fn get_default_settings() -> AppSettings {
             name: "Transcribe with Post-Processing".to_string(),
             description: "Converts your speech into text and applies AI post-processing."
                 .to_string(),
-            default_binding: default_post_process_shortcut.to_string(),
-            current_binding: default_post_process_shortcut.to_string(),
+            default_bindings: vec![default_post_process_shortcut.to_string()],
+            current_bindings: vec![default_post_process_shortcut.to_string()],
         },
     );
     bindings.insert(
@@ -639,8 +736,8 @@ pub fn get_default_settings() -> AppSettings {
             id: "cancel".to_string(),
             name: "Cancel".to_string(),
             description: "Cancels the current recording.".to_string(),
-            default_binding: "escape".to_string(),
-            current_binding: "escape".to_string(),
+            default_bindings: vec!["escape".to_string()],
+            current_bindings: vec!["escape".to_string()],
         },
     );
 
@@ -724,16 +821,11 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
         match serde_json::from_value::<AppSettings>(settings_value) {
             Ok(mut settings) => {
                 debug!("Found existing settings: {:?}", settings);
-                let default_settings = get_default_settings();
                 let mut updated = false;
 
-                // Merge default bindings into existing settings
-                for (key, value) in default_settings.bindings {
-                    if !settings.bindings.contains_key(&key) {
-                        debug!("Adding missing binding: {}", key);
-                        settings.bindings.insert(key, value);
-                        updated = true;
-                    }
+                // Merge and normalize bindings (supports migration from single-binding fields)
+                if ensure_binding_defaults(&mut settings) {
+                    updated = true;
                 }
 
                 if updated {
@@ -757,7 +849,7 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
         default_settings
     };
 
-    if ensure_post_process_defaults(&mut settings) {
+    if ensure_binding_defaults(&mut settings) || ensure_post_process_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
     }
 
@@ -781,7 +873,7 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         default_settings
     };
 
-    if ensure_post_process_defaults(&mut settings) {
+    if ensure_binding_defaults(&mut settings) || ensure_post_process_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
     }
 

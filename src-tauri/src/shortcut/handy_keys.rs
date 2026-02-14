@@ -46,7 +46,7 @@ use super::handler::handle_shortcut_event;
 enum ManagerCommand {
     Register {
         binding_id: String,
-        hotkey_string: String,
+        hotkey_strings: Vec<String>,
         response: Sender<Result<(), String>>,
     },
     Unregister {
@@ -120,7 +120,7 @@ impl HandyKeysState {
         };
 
         // Maps binding IDs to HotkeyIds and hotkey strings
-        let mut binding_to_hotkey: HashMap<String, HotkeyId> = HashMap::new();
+        let mut binding_to_hotkey: HashMap<String, Vec<HotkeyId>> = HashMap::new();
         let mut hotkey_to_binding: HashMap<HotkeyId, (String, String)> = HashMap::new(); // (binding_id, hotkey_string)
 
         loop {
@@ -141,7 +141,7 @@ impl HandyKeysState {
                 Ok(cmd) => match cmd {
                     ManagerCommand::Register {
                         binding_id,
-                        hotkey_string,
+                        hotkey_strings,
                         response,
                     } => {
                         let result = Self::do_register(
@@ -149,7 +149,7 @@ impl HandyKeysState {
                             &mut binding_to_hotkey,
                             &mut hotkey_to_binding,
                             &binding_id,
-                            &hotkey_string,
+                            &hotkey_strings,
                         );
                         let _ = response.send(result);
                     }
@@ -186,25 +186,46 @@ impl HandyKeysState {
     /// Register a hotkey
     fn do_register(
         manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
+        binding_to_hotkey: &mut HashMap<String, Vec<HotkeyId>>,
         hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
         binding_id: &str,
-        hotkey_string: &str,
+        hotkey_strings: &[String],
     ) -> Result<(), String> {
-        let hotkey: Hotkey = hotkey_string
-            .parse()
-            .map_err(|e| format!("Failed to parse hotkey '{}': {}", hotkey_string, e))?;
+        if hotkey_strings.is_empty() {
+            return Err("At least one shortcut is required".to_string());
+        }
 
-        let id = manager
-            .register(hotkey)
-            .map_err(|e| format!("Failed to register hotkey: {}", e))?;
+        let mut registered_ids: Vec<(HotkeyId, String)> = Vec::new();
+        for hotkey_string in hotkey_strings {
+            let hotkey: Hotkey = hotkey_string
+                .parse()
+                .map_err(|e| format!("Failed to parse hotkey '{}': {}", hotkey_string, e))?;
 
-        binding_to_hotkey.insert(binding_id.to_string(), id);
-        hotkey_to_binding.insert(id, (binding_id.to_string(), hotkey_string.to_string()));
+            let id = match manager.register(hotkey) {
+                Ok(id) => id,
+                Err(e) => {
+                    for (rollback_id, _) in &registered_ids {
+                        let _ = manager.unregister(*rollback_id);
+                    }
+                    return Err(format!(
+                        "Failed to register hotkey '{}': {}",
+                        hotkey_string, e
+                    ));
+                }
+            };
+
+            hotkey_to_binding.insert(id, (binding_id.to_string(), hotkey_string.to_string()));
+            registered_ids.push((id, hotkey_string.to_string()));
+        }
+
+        binding_to_hotkey.insert(
+            binding_id.to_string(),
+            registered_ids.iter().map(|(id, _)| *id).collect(),
+        );
 
         debug!(
-            "Registered handy-keys shortcut: {} -> {:?}",
-            binding_id, hotkey
+            "Registered handy-keys shortcuts: {} -> {:?}",
+            binding_id, hotkey_strings
         );
         Ok(())
     }
@@ -212,15 +233,17 @@ impl HandyKeysState {
     /// Unregister a hotkey
     fn do_unregister(
         manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
+        binding_to_hotkey: &mut HashMap<String, Vec<HotkeyId>>,
         hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
         binding_id: &str,
     ) -> Result<(), String> {
-        if let Some(id) = binding_to_hotkey.remove(binding_id) {
-            manager
-                .unregister(id)
-                .map_err(|e| format!("Failed to unregister hotkey: {}", e))?;
-            hotkey_to_binding.remove(&id);
+        if let Some(ids) = binding_to_hotkey.remove(binding_id) {
+            for id in ids {
+                manager
+                    .unregister(id)
+                    .map_err(|e| format!("Failed to unregister hotkey: {}", e))?;
+                hotkey_to_binding.remove(&id);
+            }
             debug!("Unregistered handy-keys shortcut: {}", binding_id);
         }
         Ok(())
@@ -234,7 +257,7 @@ impl HandyKeysState {
             .map_err(|_| "Failed to lock command_sender")?
             .send(ManagerCommand::Register {
                 binding_id: binding.id.clone(),
-                hotkey_string: binding.current_binding.clone(),
+                hotkey_strings: binding.current_bindings.clone(),
                 response: tx,
             })
             .map_err(|_| "Failed to send register command")?;

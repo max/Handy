@@ -24,7 +24,7 @@ interface SettingsStore {
   refreshSettings: () => Promise<void>;
   refreshAudioDevices: () => Promise<void>;
   refreshOutputDevices: () => Promise<void>;
-  updateBinding: (id: string, binding: string) => Promise<void>;
+  updateBinding: (id: string, bindings: string[]) => Promise<void>;
   resetBinding: (id: string) => Promise<void>;
   getSetting: <K extends keyof Settings>(key: K) => Settings[K] | undefined;
   isUpdatingKey: (key: string) => boolean;
@@ -291,10 +291,10 @@ export const useSettingsStore = create<SettingsStore>()(
     },
 
     // Update a specific binding
-    updateBinding: async (id, binding) => {
+    updateBinding: async (id, bindings) => {
       const { settings, setUpdating } = get();
       const updateKey = `binding_${id}`;
-      const originalBinding = settings?.bindings?.[id]?.current_binding;
+      const originalBindings = settings?.bindings?.[id]?.current_bindings;
 
       setUpdating(updateKey, true);
 
@@ -308,14 +308,14 @@ export const useSettingsStore = create<SettingsStore>()(
                   ...state.settings.bindings,
                   [id]: {
                     ...state.settings.bindings[id]!,
-                    current_binding: binding,
+                    current_bindings: bindings,
                   },
                 },
               }
             : null,
         }));
 
-        const result = await commands.changeBinding(id, binding);
+        const result = await commands.changeBinding(id, bindings);
 
         // Check if the command executed successfully
         if (result.status === "error") {
@@ -330,7 +330,7 @@ export const useSettingsStore = create<SettingsStore>()(
         console.error(`Failed to update binding ${id}:`, error);
 
         // Rollback on error
-        if (originalBinding && get().settings) {
+        if (originalBindings && get().settings) {
           set((state) => ({
             settings: state.settings
               ? {
@@ -339,7 +339,7 @@ export const useSettingsStore = create<SettingsStore>()(
                     ...state.settings.bindings,
                     [id]: {
                       ...state.settings.bindings[id]!,
-                      current_binding: originalBinding,
+                      current_bindings: originalBindings,
                     },
                   },
                 }

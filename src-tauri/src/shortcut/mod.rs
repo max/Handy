@@ -106,11 +106,11 @@ pub struct BindingResponse {
 pub fn change_binding(
     app: AppHandle,
     id: String,
-    binding: String,
+    bindings: Vec<String>,
 ) -> Result<BindingResponse, String> {
-    // Reject empty bindings — every shortcut should have a value
-    if binding.trim().is_empty() {
-        return Err("Binding cannot be empty".to_string());
+    let normalized_bindings = normalize_bindings(bindings);
+    if normalized_bindings.is_empty() {
+        return Err("At least one binding is required".to_string());
     }
 
     let mut settings = settings::get_settings(&app);
@@ -146,7 +146,7 @@ pub fn change_binding(
     // It's managed dynamically, so we don't register/unregister here
     if id == "cancel" {
         if let Some(mut b) = settings.bindings.get(&id).cloned() {
-            b.current_binding = binding;
+            b.current_bindings = normalized_bindings;
             settings.bindings.insert(id.clone(), b.clone());
             settings::write_settings(&app, settings);
             return Ok(BindingResponse {
@@ -164,7 +164,8 @@ pub fn change_binding(
     }
 
     // Validate the new shortcut for the current keyboard implementation
-    if let Err(e) = validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)
+    if let Err(e) =
+        validate_bindings_for_implementation(&normalized_bindings, settings.keyboard_implementation)
     {
         warn!("change_binding validation error: {}", e);
         return Err(e);
@@ -172,7 +173,7 @@ pub fn change_binding(
 
     // Create an updated binding
     let mut updated_binding = binding_to_modify;
-    updated_binding.current_binding = binding;
+    updated_binding.current_bindings = normalized_bindings;
 
     // Register the new binding
     if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
@@ -203,7 +204,7 @@ pub fn change_binding(
 #[specta::specta]
 pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
     let binding = settings::get_stored_binding(&app, &id);
-    change_binding(app, id, binding.default_binding)
+    change_binding(app, id, binding.default_bindings)
 }
 
 /// Temporarily unregister a binding while the user is editing it in the UI.
@@ -338,6 +339,31 @@ fn validate_shortcut_for_implementation(
     }
 }
 
+fn normalize_bindings(bindings: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    bindings
+        .into_iter()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .filter(|b| seen.insert(b.clone()))
+        .collect()
+}
+
+fn validate_bindings_for_implementation(
+    bindings: &[String],
+    implementation: KeyboardImplementation,
+) -> Result<(), String> {
+    if bindings.is_empty() {
+        return Err("At least one binding is required".to_string());
+    }
+
+    for binding in bindings {
+        validate_shortcut_for_implementation(binding, implementation)?;
+    }
+
+    Ok(())
+}
+
 /// Parse a keyboard implementation string into the enum
 fn parse_keyboard_implementation(s: &str) -> KeyboardImplementation {
     match s {
@@ -405,15 +431,15 @@ fn register_all_shortcuts_for_implementation(
 
         // Validate the shortcut for the target implementation
         if let Err(e) =
-            validate_shortcut_for_implementation(&binding.current_binding, implementation)
+            validate_bindings_for_implementation(&binding.current_bindings, implementation)
         {
             info!(
-                "Shortcut '{}' ({}) is invalid for {:?}: {}. Resetting to default.",
-                id, binding.current_binding, implementation, e
+                "Shortcut '{}' ({:?}) is invalid for {:?}: {}. Resetting to default.",
+                id, binding.current_bindings, implementation, e
             );
 
             // Reset to default
-            binding.current_binding = default_binding.current_binding.clone();
+            binding.current_bindings = default_binding.current_bindings.clone();
             current_settings
                 .bindings
                 .insert(id.clone(), binding.clone());

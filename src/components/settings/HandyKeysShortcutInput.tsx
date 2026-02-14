@@ -23,6 +23,10 @@ interface HandyKeysEvent {
   hotkey_string: string;
 }
 
+interface EditingState {
+  index: number | null;
+}
+
 export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
   descriptionMode = "tooltip",
   grouped = false,
@@ -34,34 +38,30 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     useSettings();
   const [isRecording, setIsRecording] = useState(false);
   const [currentKeys, setCurrentKeys] = useState<string>("");
-  const [originalBinding, setOriginalBinding] = useState<string>("");
+  const [originalBindings, setOriginalBindings] = useState<string[]>([]);
+  const [editing, setEditing] = useState<EditingState | null>(null);
   const shortcutRef = useRef<HTMLDivElement | null>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
-  // Use a ref to track currentKeys for the event handler (avoids stale closure)
   const currentKeysRef = useRef<string>("");
   const osType = useOsType();
 
   const bindings = getSetting("bindings") || {};
 
-  // Handle cancellation
   const cancelRecording = useCallback(async () => {
     if (!isRecording) return;
 
-    // Stop listening for backend events
     if (unlistenRef.current) {
       unlistenRef.current();
       unlistenRef.current = null;
     }
 
-    // Stop backend recording
     await commands.stopHandyKeysRecording().catch(console.error);
 
-    // Restore original binding
-    if (originalBinding) {
+    if (originalBindings.length > 0) {
       try {
-        await updateBinding(shortcutId, originalBinding);
+        await updateBinding(shortcutId, originalBindings);
       } catch (error) {
-        console.error("Failed to restore original binding:", error);
+        console.error("Failed to restore original bindings:", error);
         toast.error(t("settings.general.shortcut.errors.restore"));
       }
     }
@@ -69,17 +69,16 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     setIsRecording(false);
     setCurrentKeys("");
     currentKeysRef.current = "";
-    setOriginalBinding("");
-  }, [isRecording, originalBinding, shortcutId, updateBinding, t]);
+    setOriginalBindings([]);
+    setEditing(null);
+  }, [isRecording, originalBindings, shortcutId, updateBinding, t]);
 
-  // Set up event listener for handy-keys events
   useEffect(() => {
-    if (!isRecording) return;
+    if (!isRecording || !editing) return;
 
     let cleanup = false;
 
     const setupListener = async () => {
-      // Listen for key events from backend
       const unlisten = await listen<HandyKeysEvent>(
         "handy-keys-event",
         async (event) => {
@@ -88,14 +87,28 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
           const { hotkey_string, is_key_down } = event.payload;
 
           if (is_key_down && hotkey_string) {
-            // Update both state (for display) and ref (for release handler)
             currentKeysRef.current = hotkey_string;
             setCurrentKeys(hotkey_string);
           } else if (!is_key_down && currentKeysRef.current) {
-            // Key released - commit the shortcut using the ref value
             const keysToCommit = currentKeysRef.current;
+            const currentBindings = [
+              ...(bindings[shortcutId]?.current_bindings || []),
+            ];
+            let nextBindings = currentBindings;
+
+            if (editing.index === null) {
+              if (!nextBindings.includes(keysToCommit)) {
+                nextBindings = [...nextBindings, keysToCommit];
+              }
+            } else {
+              nextBindings = [...nextBindings];
+              nextBindings[editing.index] = keysToCommit;
+            }
+
+            nextBindings = Array.from(new Set(nextBindings.filter(Boolean)));
+
             try {
-              await updateBinding(shortcutId, keysToCommit);
+              await updateBinding(shortcutId, nextBindings);
             } catch (error) {
               console.error("Failed to change binding:", error);
               toast.error(
@@ -104,10 +117,9 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
                 }),
               );
 
-              // Reset to original binding on error
-              if (originalBinding) {
+              if (originalBindings.length > 0) {
                 try {
-                  await updateBinding(shortcutId, originalBinding);
+                  await updateBinding(shortcutId, originalBindings);
                 } catch (resetError) {
                   console.error("Failed to reset binding:", resetError);
                   toast.error(t("settings.general.shortcut.errors.reset"));
@@ -115,7 +127,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
               }
             }
 
-            // Stop recording
             if (unlistenRef.current) {
               unlistenRef.current();
               unlistenRef.current = null;
@@ -124,7 +135,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
             setIsRecording(false);
             setCurrentKeys("");
             currentKeysRef.current = "";
-            setOriginalBinding("");
+            setOriginalBindings([]);
+            setEditing(null);
           }
         },
       );
@@ -134,7 +146,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
     setupListener();
 
-    // Handle escape key to cancel
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -151,19 +162,19 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
         unlistenRef.current();
         unlistenRef.current = null;
       }
-      // Stop backend recording on unmount to prevent orphaned recording loops
       commands.stopHandyKeysRecording().catch(console.error);
     };
   }, [
     isRecording,
+    editing,
     shortcutId,
-    originalBinding,
+    originalBindings,
+    bindings,
     updateBinding,
     cancelRecording,
     t,
   ]);
 
-  // Handle click outside
   useEffect(() => {
     if (!isRecording) return;
 
@@ -180,19 +191,17 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     return () => window.removeEventListener("click", handleClickOutside);
   }, [isRecording, cancelRecording]);
 
-  // Start recording a new shortcut
-  const startRecording = async () => {
+  const startRecording = async (index: number | null) => {
     if (isRecording) return;
 
-    // Store the original binding to restore if canceled
-    setOriginalBinding(bindings[shortcutId]?.current_binding || "");
+    setOriginalBindings([...(bindings[shortcutId]?.current_bindings || [])]);
 
-    // Start backend recording
     try {
       await commands.startHandyKeysRecording(shortcutId);
       setIsRecording(true);
       setCurrentKeys("");
       currentKeysRef.current = "";
+      setEditing({ index });
     } catch (error) {
       console.error("Failed to start recording:", error);
       toast.error(
@@ -201,13 +210,31 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     }
   };
 
-  // Format the current shortcut keys being recorded
+  const removeBinding = async (index: number) => {
+    const currentBindings = [...(bindings[shortcutId]?.current_bindings || [])];
+    if (currentBindings.length <= 1) {
+      toast.error("At least one shortcut is required");
+      return;
+    }
+
+    const nextBindings = currentBindings.filter(
+      (_: string, i: number) => i !== index,
+    );
+    try {
+      await updateBinding(shortcutId, nextBindings);
+    } catch (error) {
+      console.error("Failed to remove binding:", error);
+      toast.error(
+        t("settings.general.shortcut.errors.set", { error: String(error) }),
+      );
+    }
+  };
+
   const formatCurrentKeys = (): string => {
     if (!currentKeys) return t("settings.general.shortcut.pressKeys");
     return formatKeyCombination(currentKeys, osType);
   };
 
-  // If still loading, show loading state
   if (isLoading) {
     return (
       <SettingContainer
@@ -223,7 +250,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     );
   }
 
-  // If no bindings are loaded, show empty state
   if (Object.keys(bindings).length === 0) {
     return (
       <SettingContainer
@@ -255,7 +281,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     );
   }
 
-  // Get translated name and description for the binding
   const translatedName = t(
     `settings.general.shortcut.bindings.${shortcutId}.name`,
     binding.name,
@@ -264,6 +289,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     `settings.general.shortcut.bindings.${shortcutId}.description`,
     binding.description,
   );
+
+  const currentBindings = binding.current_bindings || [];
 
   return (
     <SettingContainer
@@ -274,8 +301,42 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
       disabled={disabled}
       layout="horizontal"
     >
-      <div className="flex items-center space-x-1">
-        {isRecording ? (
+      <div className="flex flex-wrap items-center gap-1">
+        {currentBindings.map((shortcut: string, index: number) => {
+          const isEditing = isRecording && editing?.index === index;
+          return (
+            <div
+              key={`${shortcutId}-${index}`}
+              className="flex items-center gap-1"
+            >
+              {isEditing ? (
+                <div
+                  ref={shortcutRef}
+                  className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/30 rounded-md"
+                >
+                  {formatCurrentKeys()}
+                </div>
+              ) : (
+                <div
+                  className="px-2 py-1 text-sm font-semibold bg-mid-gray/10 border border-mid-gray/80 hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
+                  onClick={() => startRecording(index)}
+                >
+                  {formatKeyCombination(shortcut, osType)}
+                </div>
+              )}
+              <button
+                type="button"
+                className="px-1 text-xs text-mid-gray hover:text-white"
+                onClick={() => removeBinding(index)}
+                aria-label="Remove shortcut"
+              >
+                x
+              </button>
+            </div>
+          );
+        })}
+
+        {isRecording && editing?.index === null ? (
           <div
             ref={shortcutRef}
             className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/30 rounded-md"
@@ -283,13 +344,15 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
             {formatCurrentKeys()}
           </div>
         ) : (
-          <div
+          <button
+            type="button"
             className="px-2 py-1 text-sm font-semibold bg-mid-gray/10 border border-mid-gray/80 hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
-            onClick={startRecording}
+            onClick={() => startRecording(null)}
           >
-            {formatKeyCombination(binding.current_binding, osType)}
-          </div>
+            + Add
+          </button>
         )}
+
         <ResetButton
           onClick={() => resetBinding(shortcutId)}
           disabled={isUpdating(`binding_${shortcutId}`)}

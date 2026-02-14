@@ -69,85 +69,80 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
 
 /// Register a shortcut using Tauri's global-shortcut plugin
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    // Validate for Tauri requirements
-    if let Err(e) = validate_shortcut(&binding.current_binding) {
-        warn!(
-            "register_tauri_shortcut validation error for binding '{}': {}",
-            binding.current_binding, e
-        );
-        return Err(e);
-    }
-
-    // Parse shortcut and return error if it fails
-    let shortcut = match binding.current_binding.parse::<Shortcut>() {
-        Ok(s) => s,
-        Err(e) => {
-            let error_msg = format!(
-                "Failed to parse shortcut '{}': {}",
-                binding.current_binding, e
+    for binding_str in &binding.current_bindings {
+        // Validate for Tauri requirements
+        if let Err(e) = validate_shortcut(binding_str) {
+            warn!(
+                "register_tauri_shortcut validation error for binding '{}': {}",
+                binding_str, e
             );
-            error!("register_tauri_shortcut parse error: {}", error_msg);
+            return Err(e);
+        }
+
+        // Parse shortcut and return error if it fails
+        let shortcut = match binding_str.parse::<Shortcut>() {
+            Ok(s) => s,
+            Err(e) => {
+                let error_msg = format!("Failed to parse shortcut '{}': {}", binding_str, e);
+                error!("register_tauri_shortcut parse error: {}", error_msg);
+                return Err(error_msg);
+            }
+        };
+
+        // Prevent duplicate registrations that would silently shadow one another
+        if app.global_shortcut().is_registered(shortcut) {
+            let error_msg = format!("Shortcut '{}' is already in use", binding_str);
+            warn!("register_tauri_shortcut duplicate error: {}", error_msg);
             return Err(error_msg);
         }
-    };
 
-    // Prevent duplicate registrations that would silently shadow one another
-    if app.global_shortcut().is_registered(shortcut) {
-        let error_msg = format!("Shortcut '{}' is already in use", binding.current_binding);
-        warn!("register_tauri_shortcut duplicate error: {}", error_msg);
-        return Err(error_msg);
+        // Clone binding.id for use in the closure
+        let binding_id_for_closure = binding.id.clone();
+
+        app.global_shortcut()
+            .on_shortcut(shortcut, move |app_handle, scut, event| {
+                if scut == &shortcut {
+                    let shortcut_string = scut.into_string();
+                    let is_pressed = event.state == ShortcutState::Pressed;
+                    handle_shortcut_event(
+                        app_handle,
+                        &binding_id_for_closure,
+                        &shortcut_string,
+                        is_pressed,
+                    );
+                }
+            })
+            .map_err(|e| {
+                let error_msg = format!("Couldn't register shortcut '{}': {}", binding_str, e);
+                error!("register_tauri_shortcut registration error: {}", error_msg);
+                error_msg
+            })?;
     }
-
-    // Clone binding.id for use in the closure
-    let binding_id_for_closure = binding.id.clone();
-
-    app.global_shortcut()
-        .on_shortcut(shortcut, move |app_handle, scut, event| {
-            if scut == &shortcut {
-                let shortcut_string = scut.into_string();
-                let is_pressed = event.state == ShortcutState::Pressed;
-                handle_shortcut_event(
-                    app_handle,
-                    &binding_id_for_closure,
-                    &shortcut_string,
-                    is_pressed,
-                );
-            }
-        })
-        .map_err(|e| {
-            let error_msg = format!(
-                "Couldn't register shortcut '{}': {}",
-                binding.current_binding, e
-            );
-            error!("register_tauri_shortcut registration error: {}", error_msg);
-            error_msg
-        })?;
 
     Ok(())
 }
 
 /// Unregister a shortcut from Tauri's global-shortcut plugin
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    let shortcut = match binding.current_binding.parse::<Shortcut>() {
-        Ok(s) => s,
-        Err(e) => {
-            let error_msg = format!(
-                "Failed to parse shortcut '{}' for unregistration: {}",
-                binding.current_binding, e
-            );
-            error!("unregister_tauri_shortcut parse error: {}", error_msg);
-            return Err(error_msg);
-        }
-    };
+    for binding_str in &binding.current_bindings {
+        let shortcut = match binding_str.parse::<Shortcut>() {
+            Ok(s) => s,
+            Err(e) => {
+                let error_msg = format!(
+                    "Failed to parse shortcut '{}' for unregistration: {}",
+                    binding_str, e
+                );
+                error!("unregister_tauri_shortcut parse error: {}", error_msg);
+                return Err(error_msg);
+            }
+        };
 
-    app.global_shortcut().unregister(shortcut).map_err(|e| {
-        let error_msg = format!(
-            "Failed to unregister shortcut '{}': {}",
-            binding.current_binding, e
-        );
-        error!("unregister_tauri_shortcut error: {}", error_msg);
-        error_msg
-    })?;
+        app.global_shortcut().unregister(shortcut).map_err(|e| {
+            let error_msg = format!("Failed to unregister shortcut '{}': {}", binding_str, e);
+            error!("unregister_tauri_shortcut error: {}", error_msg);
+            error_msg
+        })?;
+    }
 
     Ok(())
 }

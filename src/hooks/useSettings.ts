@@ -23,7 +23,7 @@ interface UseSettingsReturn {
   refreshOutputDevices: () => Promise<void>;
 
   // Binding-specific actions
-  updateBinding: (id: string, binding: string) => Promise<void>;
+  updateBinding: (id: string, bindings: string[]) => Promise<void>;
   resetBinding: (id: string) => Promise<void>;
 
   // Convenience getters
